@@ -231,39 +231,6 @@ const slicePerm18 = new Int16Array(495 * 24 * 18);
     }
   }
 }
-// Min moves to reach (cornerPerm=0, slice=494): corners solved and slice edges
-// in the slice. Valid lower bound on remaining total moves mid-phase-1.
-// Level BFS with frontier counting-sorted by corner perm for cache locality.
-const csDist = (() => {
-  const dist = new Uint8Array(40320 * 495).fill(255);
-  let frontier = new Int32Array(40320 * 495);
-  let next = new Int32Array(40320 * 495);
-  const sorted = new Int32Array(40320 * 495);
-  const bucket = new Int32Array(40321);
-  let fn = 0;
-  dist[494] = 0; frontier[fn++] = 494;
-  let d = 0;
-  while (fn > 0) {
-    d++;
-    bucket.fill(0);
-    for (let i = 0; i < fn; i++) bucket[(frontier[i] >> 9) + 1]++;
-    for (let c = 0; c < 40320; c++) bucket[c + 1] += bucket[c];
-    for (let i = 0; i < fn; i++) { const v = frontier[i]; sorted[bucket[v >> 9]++] = v; }
-    let nn = 0;
-    for (let i = 0; i < fn; i++) {
-      const cur = sorted[i];
-      const c = cur >> 9, s = cur & 511;
-      const cBase = c * 18, sBase = s * 18;
-      for (let m = 0; m < 18; m++) {
-        const nc = cornerMove18[cBase + m], ns = sliceMove[sBase + m];
-        const nidx = nc * 495 + ns;
-        if (dist[nidx] === 255) { dist[nidx] = d; next[nn++] = (nc << 9) | ns; }
-      }
-    }
-    const tmp = frontier; frontier = next; next = tmp; fn = nn;
-  }
-  return dist;
-})();
 
 // Over-approximated BFS bounds. ue' = order of the 8 UD cubies among the 8
 // non-slice positions; sp' = order of slice cubies among slice positions.
@@ -332,6 +299,127 @@ const slotTables = [];
     }
   }
 }
+
+// Edge pattern databases: min moves to solve 6 tracked edge cubies (positions
+// + orientations), ignoring the rest. Exact BFS over 665280 x 64 states each.
+const invMEP = [];
+for (let m = 0; m < 18; m++) { const inv = new Int8Array(12); for (let to = 0; to < 12; to++) inv[MEP[m][to]] = to; invMEP.push(inv); }
+const POP = new Uint8Array(4096);
+for (let i = 1; i < 4096; i++) POP[i] = POP[i >> 1] + (i & 1);
+function edgePDB(cubies) {
+  const PS = 665280;
+  const packedPos = new Int32Array(PS);
+  {
+    const cnt = new Int8Array(6);
+    for (let r = 0; r < PS; r++) {
+      let x = r;
+      cnt[5] = x % 7; x = (x / 7) | 0;
+      cnt[4] = x % 8; x = (x / 8) | 0;
+      cnt[3] = x % 9; x = (x / 9) | 0;
+      cnt[2] = x % 10; x = (x / 10) | 0;
+      cnt[1] = x % 11; x = (x / 11) | 0;
+      cnt[0] = x;
+      let used = 0, pk = 0;
+      for (let i = 0; i < 6; i++) {
+        let c = cnt[i], p = 0;
+        while (true) { if (!(used & (1 << p))) { if (c === 0) break; c--; } p++; }
+        pk |= p << (4 * i);
+        used |= 1 << p;
+      }
+      packedPos[r] = pk;
+    }
+  }
+  // Build quarter-turn tables, then compose powers (permTrans stores rank*64).
+  const permTrans = new Int32Array(PS * 18);
+  const deltaTrans = new Uint8Array(PS * 18);
+  const qT = [], qD = [];
+  for (let f = 0; f < 6; f++) {
+    const m = f * 3;
+    const T = new Int32Array(PS), D = new Uint8Array(PS);
+    for (let r = 0; r < PS; r++) {
+      const pk = packedPos[r];
+      let used = 0, nr = 0, delta = 0;
+      for (let i = 0; i < 6; i++) {
+        const np = invMEP[m][(pk >> (4 * i)) & 15];
+        if (MEO[m][np]) delta |= 1 << i;
+        nr = nr * (12 - i) + POP[((1 << np) - 1) & ~used];
+        used |= 1 << np;
+      }
+      T[r] = nr; D[r] = delta;
+    }
+    qT.push(T); qD.push(D);
+  }
+  for (let f = 0; f < 6; f++) {
+    const T = qT[f], D = qD[f];
+    for (let r = 0; r < PS; r++) {
+      const r1 = T[r];
+      const r2 = T[r1];
+      permTrans[r * 18 + f * 3] = r1 * 64;
+      deltaTrans[r * 18 + f * 3] = D[r];
+      permTrans[r * 18 + f * 3 + 1] = r2 * 64;
+      deltaTrans[r * 18 + f * 3 + 1] = D[r] ^ D[r1];
+      permTrans[r * 18 + f * 3 + 2] = T[r2] * 64;
+      deltaTrans[r * 18 + f * 3 + 2] = D[r] ^ D[r1] ^ D[r2];
+    }
+  }
+  let gr = 0, gused = 0;
+  for (let i = 0; i < 6; i++) { gr = gr * (12 - i) + POP[((1 << cubies[i]) - 1) & ~gused]; gused |= 1 << cubies[i]; }
+  const dist = new Uint8Array(PS * 64).fill(255);
+  let cap = 1 << 24;
+  let frontier = new Int32Array(cap);
+  let next = new Int32Array(cap);
+  const cand = new Int32Array(1 << 26);
+  const candSorted = new Int32Array(1 << 26);
+  const bucket = new Int32Array(PS * 64 / 65536 + 2);
+  const NB = bucket.length - 1;
+  let fn = 0;
+  dist[gr * 64] = 0; frontier[fn++] = gr * 64;
+  let d = 0;
+  while (fn > 0 && d < 8) {
+    d++;
+    let nn = 0;
+    for (let start = 0; start < fn; start += 3000000) {
+      const end = Math.min(fn, start + 3000000);
+      let cn = 0;
+      for (let i = start; i < end; i++) {
+        const cur = frontier[i];
+        const ps = cur >> 6, ori = cur & 63;
+        const base = ps * 18;
+        for (let m = 0; m < 18; m++) cand[cn++] = permTrans[base + m] + (ori ^ deltaTrans[base + m]);
+      }
+      bucket.fill(0);
+      for (let i = 0; i < cn; i++) bucket[(cand[i] >> 16) + 1]++;
+      for (let b = 0; b < NB; b++) bucket[b + 1] += bucket[b];
+      for (let i = 0; i < cn; i++) { const v = cand[i]; candSorted[bucket[v >> 16]++] = v; }
+      for (let i = 0; i < cn; i++) {
+        const nidx = candSorted[i];
+        if (dist[nidx] === 255) {
+          dist[nidx] = d;
+          if (nn === cap) { const nf2 = new Int32Array(cap * 2); nf2.set(next); next = nf2; cap *= 2; }
+          next[nn++] = nidx;
+        }
+      }
+    }
+    const tmp = frontier; frontier = next; next = tmp; fn = nn;
+  }
+  for (let i = 0; i < dist.length; i++) if (dist[i] === 255) dist[i] = 9;
+  return { dist, permTrans, deltaTrans, cubies };
+}
+const pdb1 = edgePDB([0, 1, 2, 3, 4, 5]);
+const pdb2 = edgePDB([6, 7, 8, 9, 10, 11]);
+const p1PT = pdb1.permTrans, p1DT = pdb1.deltaTrans, p1D = pdb1.dist;
+const p2PT = pdb2.permTrans, p2DT = pdb2.deltaTrans, p2D = pdb2.dist;
+function edgeIndex(pdb, ep, eo) {
+  let r = 0, ori = 0, used = 0;
+  for (let i = 0; i < 6; i++) {
+    const p = ep.indexOf(pdb.cubies[i]);
+    r = r * (12 - i) + POP[((1 << p) - 1) & ~used];
+    used |= 1 << p;
+    if (eo[p]) ori |= 1 << i;
+  }
+  return r * 64 + ori;
+}
+
 const slotTrans = [];
 for (let i = 0; i < 495 * 18; i++) slotTrans.push(slotTables[slotMapId[i]]);
 // Corner pattern database: min moves to solve corners (perm + twist) ignoring
@@ -340,67 +428,45 @@ const cornerPDB = (() => {
   const dist = new Uint8Array(40320 * 2187).fill(255);
   const cm2187 = new Int32Array(40320 * 18);
   for (let i = 0; i < cm2187.length; i++) cm2187[i] = cornerMove18[i] * 2187;
-  let cap = 1 << 25;
+  let cap = 1 << 24;
   let frontier = new Int32Array(cap);
-  let sorted = new Int32Array(cap);
-  const bucket = new Int32Array(40321);
+  let next = new Int32Array(cap);
+  const cand = new Int32Array(1 << 25);
+  const candSorted = new Int32Array(1 << 25);
+  const bucket = new Int32Array(40320 * 2187 / 65536 + 2);
+  const NB = bucket.length - 1;
   let fn = 0;
   dist[0] = 0; frontier[fn++] = 0;
   let d = 0;
-  while (fn > 0 && d < 9) {
+  while (fn > 0 && d < 8) {
     d++;
-    if (fn > sorted.length) sorted = new Int32Array(fn * 2);
-    bucket.fill(0);
-    for (let i = 0; i < fn; i++) bucket[(frontier[i] >> 12) + 1]++;
-    for (let c = 0; c < 40320; c++) bucket[c + 1] += bucket[c];
-    for (let i = 0; i < fn; i++) { const v = frontier[i]; sorted[bucket[v >> 12]++] = v; }
     let nn = 0;
-    for (let i = 0; i < fn; i++) {
-      const cur = sorted[i];
-      const c = cur >> 12, t = cur & 4095;
-      const cBase = c * 18, tBase = t * 18;
-      for (let m = 0; m < 18; m++) {
-        const nt = twistMove[tBase + m];
-        const nidx = cm2187[cBase + m] + nt;
+    for (let start = 0; start < fn; start += 1500000) {
+      const end = Math.min(fn, start + 1500000);
+      let cn = 0;
+      for (let i = start; i < end; i++) {
+        const cur = frontier[i];
+        const c = cur >> 12, t = cur & 4095;
+        const cBase = c * 18, tBase = t * 18;
+        for (let m = 0; m < 18; m++) cand[cn++] = cm2187[cBase + m] + twistMove[tBase + m];
+      }
+      bucket.fill(0);
+      for (let i = 0; i < cn; i++) bucket[(cand[i] >> 16) + 1]++;
+      for (let b = 0; b < NB; b++) bucket[b + 1] += bucket[b];
+      for (let i = 0; i < cn; i++) { const v = cand[i]; candSorted[bucket[v >> 16]++] = v; }
+      for (let i = 0; i < cn; i++) {
+        const nidx = candSorted[i];
         if (dist[nidx] === 255) {
           dist[nidx] = d;
-          if (nn === cap) { const nf2 = new Int32Array(cap * 2); nf2.set(frontier); frontier = nf2; cap *= 2; }
-          frontier[nn++] = (cornerMove18[cBase + m] << 12) | nt;
+          if (nn === cap) { const nf2 = new Int32Array(cap * 2); nf2.set(next); next = nf2; cap *= 2; }
+          const nc = (nidx / 2187) | 0;
+          next[nn++] = (nc << 12) | (nidx - nc * 2187);
         }
       }
     }
-    fn = nn;
+    const tmp = frontier; frontier = next; next = tmp; fn = nn;
   }
   for (let i = 0; i < dist.length; i++) if (dist[i] === 255) dist[i] = 10;
-  return dist;
-})();
-const cspDist = (() => {
-  // S(sp', m): possible sp'' values over all slice coords.
-  const S = [];
-  for (let sp = 0; sp < 24; sp++) {
-    S.push([]);
-    for (let m = 0; m < 18; m++) {
-      const set = new Set();
-      for (let s = 0; s < 495; s++) set.add(slicePerm18[(s * 24 + sp) * 18 + m]);
-      S[sp].push([...set]);
-    }
-  }
-  const dist = new Uint8Array(40320 * 24).fill(255);
-  const q = new Int32Array(40320 * 24);
-  let qh = 0, qt = 0;
-  dist[0] = 0; q[qt++] = 0;
-  while (qh < qt) {
-    const cur = q[qh++];
-    const c = (cur / 24) | 0, sp = cur % 24;
-    const d = dist[cur] + 1;
-    for (let m = 0; m < 18; m++) {
-      const nc = cornerMove18[c * 18 + m];
-      for (const nsp of S[sp][m]) {
-        const nidx = nc * 24 + nsp;
-        if (dist[nidx] === 255) { dist[nidx] = d; q[qt++] = nidx; }
-      }
-    }
-  }
   return dist;
 })();
 
@@ -410,8 +476,84 @@ const h2 = (c, e, sp) => Math.max(pCornerSlice[c * 24 + sp], pEdgeSlice[e * 24 +
 // ---------- search ----------
 let nodes = 0, nodeBudget = 0, aborted = false, subAborted = false, sol2Len = 0;
 
+// Meet-in-the-middle phase 2: BFS from solved in the phase-2 graph to depth 8,
+// stored in a hash table (dist + BFS move). Phase-2 search then only explores
+// to depth cap-8 and finishes via table lookups.
+const MITM_SIZE = 1 << 23, MITM_MASK = MITM_SIZE - 1;
+const mitmK1 = new Uint32Array(MITM_SIZE).fill(0xFFFFFFFF);
+const mitmK2 = new Uint32Array(MITM_SIZE);
+const mitmD = new Uint8Array(MITM_SIZE);
+const mitmM = new Uint8Array(MITM_SIZE);
+function mitmHash(k1, k2) { return (Math.imul(k1, 2654435761) ^ Math.imul(k2, 40503)) & MITM_MASK; }
+function mitmLookup(c, e, sp) {
+  const k1 = c * 24 + sp;
+  let h = mitmHash(k1, e);
+  while (true) {
+    if (mitmK1[h] === 0xFFFFFFFF) return -1;
+    if (mitmK1[h] === k1 && mitmK2[h] === e) return h;
+    h = (h + 1) & MITM_MASK;
+  }
+}
+{
+  let frontier = new Float64Array(1 << 20);
+  let next = new Float64Array(1 << 20);
+  let fn = 0;
+  frontier[fn++] = 0;
+  let h0 = mitmHash(0, 0);
+  mitmK1[h0] = 0; mitmK2[h0] = 0; mitmD[h0] = 0; mitmM[h0] = 255;
+  for (let d = 1; d <= 8; d++) {
+    let nn = 0;
+    for (let i = 0; i < fn; i++) {
+      const cur = frontier[i];
+      const sp = cur % 24, tmp = (cur / 24) | 0, e = tmp % 40320, c = (tmp / 40320) | 0;
+      const cBase = c * 10, eBase = e * 10, spBase = sp * 10;
+      for (let mi = 0; mi < 10; mi++) {
+        const nc = cornerMove[cBase + mi], ne = udEdgeMove[eBase + mi], nsp = slicePermMove[spBase + mi];
+        const k1 = nc * 24 + nsp;
+        let h = mitmHash(k1, ne);
+        while (true) {
+          if (mitmK1[h] === 0xFFFFFFFF) {
+            mitmK1[h] = k1; mitmK2[h] = ne; mitmD[h] = d; mitmM[h] = mi;
+            if (nn === next.length) { const nf2 = new Float64Array(next.length * 2); nf2.set(next); next = nf2; }
+            next[nn++] = (nc * 40320 + ne) * 24 + nsp;
+            break;
+          }
+          if (mitmK1[h] === k1 && mitmK2[h] === ne) break;
+          h = (h + 1) & MITM_MASK;
+        }
+      }
+    }
+    const tmp = frontier; frontier = next; next = tmp; fn = nn;
+    if (fn === 0) break;
+  }
+}
+// Build phase-2 suffix from a table state: follow BFS parent moves inverted.
+function mitmSuffix(c, e, sp, out) {
+  let len = 0;
+  while (c !== 0 || e !== 0 || sp !== 0) {
+    const h = mitmLookup(c, e, sp);
+    const mi = mitmM[h];
+    const m = P2[mi];
+    const inv = ((m / 3) | 0) * 3 + (2 - (m % 3));
+    out[len++] = inv;
+    const imi = P2.indexOf(inv);
+    c = cornerMove[c * 10 + imi]; e = udEdgeMove[e * 10 + imi]; sp = slicePermMove[sp * 10 + imi];
+  }
+  return len;
+}
+
 function dfs2(c, e, sp, depth, maxDepth, prevFace, prevAxis, path, limit) {
   if (c === 0 && e === 0 && sp === 0) { sol2Len = depth; return true; }
+  const mh = mitmLookup(c, e, sp);
+  if (mh >= 0) {
+    const md = mitmD[mh];
+    if (md > maxDepth - depth) return false;
+    const suffix = new Int8Array(8);
+    const sl = mitmSuffix(c, e, sp, suffix);
+    for (let i = 0; i < sl; i++) path[depth + i] = suffix[i];
+    sol2Len = depth + sl;
+    return true;
+  }
   if (depth === maxDepth) return false;
   if (h2(c, e, sp) > maxDepth - depth) return false;
   if (++nodes > limit) { if (nodes > nodeBudget) aborted = true; else subAborted = true; return false; }
@@ -484,15 +626,15 @@ const ttK3 = new Uint32Array(TT_SIZE);
 const ttD = new Uint8Array(TT_SIZE);
 const ttGenArr = new Uint32Array(TT_SIZE);
 let ttGen = 0;
-const chM = [], chT = [], chF = [], chS = [], chC = [], chH = [], chSP = [], chUE = [], chIX = [];
+const chM = [], chT = [], chF = [], chS = [], chC = [], chH = [], chSP = [], chUE = [], chIX = [], chE1 = [], chE2 = [];
 for (let d = 0; d <= MAXD; d++) {
   chM.push(new Int8Array(18)); chT.push(new Int16Array(18)); chF.push(new Int16Array(18));
-  chS.push(new Int16Array(18)); chC.push(new Int32Array(18)); chH.push(new Int8Array(18)); chSP.push(new Int8Array(18)); chUE.push(new Int32Array(18)); chIX.push(new Int8Array(18));
+  chS.push(new Int16Array(18)); chC.push(new Int32Array(18)); chH.push(new Int8Array(18)); chSP.push(new Int8Array(18)); chUE.push(new Int32Array(18)); chIX.push(new Int8Array(18)); chE1.push(new Int32Array(18)); chE2.push(new Int32Array(18));
 }
-function dfsX(depth, d1max, t, f, s, cperm, sp, ue, exc, prevFace, prevAxis, path, onGoal, allowExc, segLen) {
+function dfsX(depth, d1max, t, f, s, cperm, sp, ue, e1, e2, exc, prevFace, prevAxis, path, onGoal, allowExc, segLen) {
   const inSub = t === 0 && f === 0 && s === 494;
   if (inSub) {
-    if (onGoal(depth, path, cperm, sp, ue)) return true;
+    if (onGoal(depth, path, cperm, sp, ue, e1, e2)) return true;
     if (aborted || !allowExc || exc === 1 || depth === d1max) return aborted;
   } else if (depth === d1max) return false;
   if (++nodes > nodeBudget) { aborted = true; return true; }
@@ -509,7 +651,7 @@ function dfsX(depth, d1max, t, f, s, cperm, sp, ue, exc, prevFace, prevAxis, pat
     }
     if (seen) return false;
   }
-  const ms = chM[depth], ts = chT[depth], fs = chF[depth], ss = chS[depth], cs = chC[depth], hs = chH[depth], sps = chSP[depth], ues = chUE[depth], ix = chIX[depth];
+  const ms = chM[depth], ts = chT[depth], fs = chF[depth], ss = chS[depth], cs = chC[depth], hs = chH[depth], sps = chSP[depth], ues = chUE[depth], ix = chIX[depth], e1s = chE1[depth], e2s = chE2[depth];
   let cnt = 0;
   const nMoves = inSub ? 8 : 18;
   const tBase = t * 18, fBase = f * 18, sBase = s * 18, cBase = cperm * 18, spBase = (s * 24 + sp) * 18;
@@ -525,16 +667,18 @@ function dfsX(depth, d1max, t, f, s, cperm, sp, ue, exc, prevFace, prevAxis, pat
     if (depth + 1 + nh > d1max) continue;
     if (exc === 1 && segLen + 1 + nh > 8) continue; // excursion segment cap
     const nc = cornerMove18[cBase + m];
-    const nsp = slicePerm18[spBase + m];
-    const nue = slotTrans[sBase + m][ue];
     let bound = nh;
     const cpd = cornerPDB[nc * 2187 + nt]; if (cpd > bound) bound = cpd;
     if (depth + 1 + bound > pruneCap) continue;
-    const csd = csDist[nc * 495 + ns]; if (csd > bound) bound = csd;
+    const nsp = slicePerm18[spBase + m];
+    const nue = slotTrans[sBase + m][ue];
+    const ne1 = p1PT[(e1 >> 6) * 18 + m] + ((e1 & 63) ^ p1DT[(e1 >> 6) * 18 + m]);
+    const e1d = p1D[ne1]; if (e1d > bound) bound = e1d;
     if (depth + 1 + bound > pruneCap) continue;
-    const cspd = cspDist[nc * 24 + nsp]; if (cspd > bound) bound = cspd;
+    const ne2 = p2PT[(e2 >> 6) * 18 + m] + ((e2 & 63) ^ p2DT[(e2 >> 6) * 18 + m]);
+    const e2d = p2D[ne2]; if (e2d > bound) bound = e2d;
     if (depth + 1 + bound > pruneCap) continue;
-    ms[cnt] = m; ts[cnt] = nt; fs[cnt] = nf; ss[cnt] = ns; cs[cnt] = nc; hs[cnt] = bound; sps[cnt] = nsp; ues[cnt] = nue;
+    ms[cnt] = m; ts[cnt] = nt; fs[cnt] = nf; ss[cnt] = ns; cs[cnt] = nc; hs[cnt] = bound; sps[cnt] = nsp; ues[cnt] = nue; e1s[cnt] = ne1; e2s[cnt] = ne2;
     let i = cnt++;
     while (i > 0 && hs[ix[i - 1]] > bound) { ix[i] = ix[i - 1]; i--; }
     ix[i] = cnt - 1;
@@ -545,7 +689,7 @@ function dfsX(depth, d1max, t, f, s, cperm, sp, ue, exc, prevFace, prevAxis, pat
     const k = ix[i];
     const m = ms[k];
     path[depth] = m;
-    if (dfsX(depth + 1, d1max, ts[k], fs[k], ss[k], cs[k], sps[k], ues[k], childExc, FACE[m], AXIS[m], path, onGoal, allowExc, childSeg)) return true;
+    if (dfsX(depth + 1, d1max, ts[k], fs[k], ss[k], cs[k], sps[k], ues[k], e1s[k], e2s[k], childExc, FACE[m], AXIS[m], path, onGoal, allowExc, childSeg)) return true;
     if (aborted) return true;
   }
   return false;
@@ -564,27 +708,34 @@ function udPermOf(ep) {
   return permRank(tmp, 0, 8, 0);
 }
 function loadCube(cube) {
-  return [twistOf(cube.co), flipOf(cube.eo), sliceOf(cube.ep), permRank(cube.cp, 0, 8, 0), slicePermOf(cube.ep), udPermOf(cube.ep)];
+  return [twistOf(cube.co), flipOf(cube.eo), sliceOf(cube.ep), permRank(cube.cp, 0, 8, 0), slicePermOf(cube.ep), udPermOf(cube.ep), edgeIndex(pdb1, cube.ep, cube.eo), edgeIndex(pdb2, cube.ep, cube.eo)];
 }
 
-// First complete solution: strict two-phase, stop at the first phase-2 finish.
+// First complete solution: strict two-phase; try several subgroup goals and
+// keep the shortest total found.
 function quickSolve(cube, budget) {
-  const [t0, f0, s0, c0, sp0, ue0] = loadCube(cube);
+  const [t0, f0, s0, c0, sp0, ue0, e10, e20] = loadCube(cube);
   nodes = 0; nodeBudget = budget; aborted = false; pruneCap = 32; ttGen++;
   let best = null;
+  let tried = 0;
   const path = new Int8Array(MAXD);
-  dfsX(0, 12, t0, f0, s0, c0, sp0, ue0, 0, -1, -1, path, (depth, p1, cperm, sp, ue) => {
-    let sol2 = solve2Any(cperm, ue, sp, 16, Math.min(nodeBudget, nodes + 150000));
-    if (!sol2 && !aborted) sol2 = solve2Any(cperm, ue, sp, 20, Math.min(nodeBudget, nodes + 250000));
-    if (sol2) { best = [...p1.slice(0, depth), ...sol2]; return true; }
-    return aborted;
+  dfsX(0, 12, t0, f0, s0, c0, sp0, ue0, e10, e20, 0, -1, -1, path, (depth, p1, cperm, sp, ue) => {
+    const cap = best ? best.length - 1 - depth : 18;
+    if (cap < h2(cperm, ue, sp)) return false;
+    const sol2 = solve2Any(cperm, ue, sp, cap, Math.min(nodeBudget, nodes + 150000));
+    if (sol2) {
+      const total = depth + sol2.length;
+      if (!best || total < best.length) { best = [...p1.slice(0, depth), ...sol2]; pruneCap = best.length - 1; }
+    }
+    tried++;
+    return tried >= 10 || aborted;
   }, false, 0);
   return best;
 }
 
 // Short excursion segment search: from a subgroup state A, leave the subgroup
 // and return within 5 moves to a subgroup state B; try phase 2 from B.
-function dfsSeg(seg, dA, t, f, s, cperm, sp, ue, prevFace, prevAxis, segPath, ctx) {
+function dfsSeg(seg, dA, t, f, s, cperm, sp, ue, e1, e2, prevFace, prevAxis, segPath, ctx) {
   if (seg >= 2 && t === 0 && f === 0 && s === 494) {
     const total = dA + seg;
     const h = h2(cperm, ue, sp);
@@ -593,7 +744,7 @@ function dfsSeg(seg, dA, t, f, s, cperm, sp, ue, prevFace, prevAxis, segPath, ct
       const prev = ctx.seenB.get(key);
       if (prev === undefined || prev > total) {
         ctx.seenB.set(key, total);
-        ctx.goalsB.push([total + h, total, cperm, sp, ue, [...ctx.pathA, ...segPath.slice(0, seg)]]);
+        ctx.goalsB.push([total + h, total, cperm, sp, ue, [...ctx.pathA, ...segPath.slice(0, seg)], e1, e2]);
         if (total + h < ctx.cur.length) {
           const sol2 = solve2Any(cperm, ue, sp, ctx.cur.length - 1 - total, Math.min(nodeBudget, nodes + 100000));
           if (sol2) { ctx.cur = [...ctx.pathA, ...segPath.slice(0, seg), ...sol2]; ctx.improved = true; }
@@ -618,15 +769,19 @@ function dfsSeg(seg, dA, t, f, s, cperm, sp, ue, prevFace, prevAxis, segPath, ct
     const hC = pTwistFlip[nt * 2048 + nf]; if (hC > nh) nh = hC;
     if (seg + 1 + nh > 5) continue;
     const nc = cornerMove18[cBase + m];
-    const nsp = slicePerm18[spBase + m];
-    const nue = slotTrans[sBase + m][ue];
     let bound = nh;
     const cpd = cornerPDB[nc * 2187 + nt]; if (cpd > bound) bound = cpd;
     if (dA + seg + 1 + bound > cap) continue;
-    const csd = csDist[nc * 495 + ns]; if (csd > bound) bound = csd;
+    const nsp = slicePerm18[spBase + m];
+    const nue = slotTrans[sBase + m][ue];
+    const ne1 = p1PT[(e1 >> 6) * 18 + m] + ((e1 & 63) ^ p1DT[(e1 >> 6) * 18 + m]);
+    const e1d = p1D[ne1]; if (e1d > bound) bound = e1d;
+    if (dA + seg + 1 + bound > cap) continue;
+    const ne2 = p2PT[(e2 >> 6) * 18 + m] + ((e2 & 63) ^ p2DT[(e2 >> 6) * 18 + m]);
+    const e2d = p2D[ne2]; if (e2d > bound) bound = e2d;
     if (dA + seg + 1 + bound > cap) continue;
     segPath[seg] = m;
-    if (dfsSeg(seg + 1, dA, nt, nf, ns, nc, nsp, nue, face, axis, segPath, ctx)) return true;
+    if (dfsSeg(seg + 1, dA, nt, nf, ns, nc, nsp, nue, ne1, ne2, face, axis, segPath, ctx)) return true;
     if (aborted) return true;
   }
   return false;
@@ -636,19 +791,19 @@ function dfsSeg(seg, dA, t, f, s, cperm, sp, ue, prevFace, prevAxis, segPath, ct
 // (pruneCap tightens on gains), then run short excursion segments from the
 // collected goals (two rounds; round 2 segments start from round 1 returns).
 function improveAll(cube, best, budget1, budget2) {
-  const [t0, f0, s0, c0, sp0, ue0] = loadCube(cube);
+  const [t0, f0, s0, c0, sp0, ue0, e10, e20] = loadCube(cube);
   let cur = best;
   const path = new Int8Array(MAXD);
   nodes = 0; nodeBudget = budget1; aborted = false; ttGen++;
   pruneCap = cur.length - 1;
   const goalsA = [];
   const seenA = new Map();
-  dfsX(0, 12, t0, f0, s0, c0, sp0, ue0, 0, -1, -1, path, (depth, p1, cperm, sp, ue) => {
+  dfsX(0, 12, t0, f0, s0, c0, sp0, ue0, e10, e20, 0, -1, -1, path, (depth, p1, cperm, sp, ue, e1, e2) => {
     const key = (cperm * 24 + sp) * 40320 + ue;
     const prev = seenA.get(key);
     if (prev === undefined || prev > depth) {
       seenA.set(key, depth);
-      if (depth <= cur.length - 3) goalsA.push([depth + h2(cperm, ue, sp), depth, cperm, sp, ue, Array.from(p1.slice(0, depth))]);
+      if (depth <= cur.length - 3) goalsA.push([depth + h2(cperm, ue, sp), depth, cperm, sp, ue, Array.from(p1.slice(0, depth)), e1, e2]);
     }
     if (depth + h2(cperm, ue, sp) >= cur.length) return false;
     if (prev !== undefined && prev <= depth) return false;
@@ -673,7 +828,7 @@ function improveAll(cube, best, budget1, budget2) {
       if (dA + 2 >= ctx.cur.length) continue;
       ctx.pathA = g[5];
       const lastM = dA > 0 ? g[5][dA - 1] : -1;
-      dfsSeg(0, dA, 0, 0, 494, g[2], g[3], g[4], lastM >= 0 ? FACE[lastM] : -1, lastM >= 0 ? AXIS[lastM] : -1, segPath, ctx);
+      dfsSeg(0, dA, 0, 0, 494, g[2], g[3], g[4], g[6], g[7], lastM >= 0 ? FACE[lastM] : -1, lastM >= 0 ? AXIS[lastM] : -1, segPath, ctx);
     }
     frontier = ctx.goalsB.sort((a, b) => a[0] - b[0]);
     if (!frontier.length) break;
@@ -684,13 +839,13 @@ function improveAll(cube, best, budget1, budget2) {
 // Tree excursion: full DFS with one subgroup pass-through (segment cap 8),
 // phase-2 attempts inline at subgroup states, pruneCap tightens on gains.
 function improveTree(cube, best, budget) {
-  const [t0, f0, s0, c0, sp0, ue0] = loadCube(cube);
+  const [t0, f0, s0, c0, sp0, ue0, e10, e20] = loadCube(cube);
   nodes = 0; nodeBudget = budget; aborted = false; ttGen++;
   let cur = best;
   pruneCap = cur.length - 1;
   const path = new Int8Array(MAXD);
   const tried = new Map();
-  dfsX(0, 16, t0, f0, s0, c0, sp0, ue0, 0, -1, -1, path, (depth, p1, cperm, sp, ue) => {
+  dfsX(0, 16, t0, f0, s0, c0, sp0, ue0, e10, e20, 0, -1, -1, path, (depth, p1, cperm, sp, ue) => {
     if (depth + h2(cperm, ue, sp) >= cur.length) return false;
     const key = (cperm * 24 + sp) * 40320 + ue;
     const prev = tried.get(key);
@@ -728,16 +883,16 @@ const ids = readdirSync(IN).sort().filter((id) => existsSync(join(IN, id, 'cube.
 const cubes = ids.map((id) => parse(readFileSync(join(IN, id, 'cube.txt'), 'utf8').trim()));
 
 const QUICK_BUDGET = 150000;
-const STAGE1_BUDGET = 500000;
-const SEG_BUDGET = 300000;
-const TREE_BUDGET = 700000;
+const STAGE1_BUDGET = 700000;
+const SEG_BUDGET = 200000;
+const TREE_BUDGET = 900000;
 
 const solutions = cubes.map((cube) => quickSolve(cube, QUICK_BUDGET));
 for (let i = 0; i < cubes.length; i++) {
   if (solutions[i]) solutions[i] = improveAll(cubes[i], solutions[i], STAGE1_BUDGET, SEG_BUDGET);
 }
 for (let i = 0; i < cubes.length; i++) {
-  if (solutions[i] && solutions[i].length > 17) solutions[i] = improveTree(cubes[i], solutions[i], TREE_BUDGET);
+  if (solutions[i] && solutions[i].length > 19) solutions[i] = improveTree(cubes[i], solutions[i], TREE_BUDGET);
 }
 
 for (let i = 0; i < ids.length; i++) {
