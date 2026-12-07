@@ -619,7 +619,7 @@ for (let m = 0; m < 18; m++) { FACE[m] = (m / 3) | 0; AXIS[m] = FACE[m] % 3; }
 // Transposition table: prune a state revisited at >= the depth of its first
 // visit in this search (the first visit explored a superset of children,
 // since pruneCap only tightens). Keyed by full coordinates + prevFace + exc.
-const TT_SIZE = 1 << 22, TT_MASK = TT_SIZE - 1;
+const TT_SIZE = 1 << 23, TT_MASK = TT_SIZE - 1;
 const ttK1 = new Uint32Array(TT_SIZE);
 const ttK2 = new Uint32Array(TT_SIZE);
 const ttK3 = new Uint32Array(TT_SIZE);
@@ -644,7 +644,7 @@ function dfsX(depth, d1max, t, f, s, cperm, sp, ue, e1, e2, exc, prevFace, prevA
     const k3 = ue * 256 + (prevFace + 1) * 32 + exc * 16 + (exc === 1 ? segLen : 0);
     let h = (Math.imul(k1, 2654435761) ^ Math.imul(k2, 40503) ^ Math.imul(k3, 97)) & TT_MASK;
     let seen = false;
-    while (true) {
+    for (let probe = 0; probe < 128; probe++) {
       if (ttGenArr[h] !== ttGen) { ttGenArr[h] = ttGen; ttK1[h] = k1; ttK2[h] = k2; ttK3[h] = k3; ttD[h] = depth; break; }
       if (ttK1[h] === k1 && ttK2[h] === k2 && ttK3[h] === k3) { if (ttD[h] <= depth) seen = true; else ttD[h] = depth; break; }
       h = (h + 1) & TT_MASK;
